@@ -29,7 +29,7 @@ from typing import Dict, Tuple
 import numpy as np
 import pandas as pd
 
-# 特征单位与物理含义元数据（面试/文档可直接引用）
+# 特征单位与物理含义元数据（供文档与下游模块使用）
 FEATURE_UNITS: Dict[str, Tuple[str, str]] = {
     "dT_dt": ("°C/min", "单体温升速率（一阶差分+平滑），热失控前兆核心特征"),
     "delta_V": ("V", "单体电压相对组内中位数的偏离，体现微内阻/容量发散"),

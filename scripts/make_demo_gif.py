@@ -2,7 +2,7 @@
 make_demo_gif.py — 生成演示动图（真实检测结果渲染）
 ====================================================
 对 NASA 虚拟电池组注入热失控前兆，运行完整诊断链路，把“温升斜率突变 →
-二级预警”的过程渲染为 GIF，用于 README / 简历 / 演示。
+二级预警”的过程渲染为 GIF，用于 README / 文档 / 演示。
 
 用法：python scripts/make_demo_gif.py
 输出：docs/demo_thermal.gif

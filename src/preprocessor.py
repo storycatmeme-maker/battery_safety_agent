@@ -67,7 +67,7 @@ REGIMES = (REGIME_CHARGE, REGIME_DISCHARGE, REGIME_REST, REGIME_TRANSITION)
 
 @dataclass
 class BatteryQualityReport:
-    """数据质量审计报告（供运维数据分析岗位的汇报/面试使用）。"""
+    """数据质量审计报告（供运维数据分析汇报使用）。"""
 
     n_cells: int
     n_samples_total: int
