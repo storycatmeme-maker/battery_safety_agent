@@ -51,14 +51,15 @@ def main() -> None:
 
     cleaned, _ = BatteryPreprocessor().process(raw)
     feats, _ = BatteryFeatureExtractor().extract(cleaned)
-    det = HybridAnomalyDetector(sensitivity=0.95)
+    det = HybridAnomalyDetector(sensitivity=0.99)
     det.fit(feats)
     scored = det.score(feats)
     summary = det.summarize(scored)
 
     inj = scored[(scored["cell_id"] == meta["cell_id"]) & (scored["level"] >= 2)
+                 & (scored["dtdt_sustained"])
                  & (scored["timestamp"] >= meta["t_start"])]
-    lead_min = (float(inj["timestamp"].min()) - meta["t_start"]) / 60.0 if not inj.empty else None
+    delay_min = (float(inj["timestamp"].min()) - meta["t_start"]) / 60.0 if not inj.empty else None
 
     win = cleaned[(cleaned["timestamp"] >= VIEW_T0) & (cleaned["timestamp"] <= VIEW_T1)]
     cells = sorted(win["cell_id"].unique())
@@ -95,9 +96,9 @@ def main() -> None:
         axes[0].legend(ncol=4, fontsize=8, loc="upper right")
         axes[0].axvline(T_START, color="grey", ls="--", lw=0.8)
         axes[0].text(T_START + 40, axes[0].get_ylim()[1] * 0.98, "注入点", fontsize=8, color="grey")
-        status = "二级预警（疑似内短路/热失控前兆）" if lead_min is not None else "运行中"
+        status = "二级预警（疑似内短路/热失控前兆）" if delay_min is not None else "运行中"
         axes[0].set_title(f"t={t_now:.0f}s　{status}"
-                          + (f"　提前量≈{lead_min:.1f} min" if lead_min is not None else ""),
+                          + (f"　检出延迟≈{delay_min:.1f} min" if delay_min is not None else ""),
                           fontsize=9, loc="left")
         fig.tight_layout(rect=[0, 0, 1, 0.96])
         fig.canvas.draw()
@@ -111,7 +112,7 @@ def main() -> None:
     frames[0].save(out_path, save_all=True, append_images=frames[1:],
                    duration=int(1000 / FPS), loop=0)
     print(f"GIF written: {out_path}  ({len(frames)} frames, {out_path.stat().st_size/1024:.0f} KB)")
-    print("status:", summary["pack_health_status"], "| lead_min:", lead_min)
+    print("status:", summary["pack_health_status"], "| delay_min:", delay_min)
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ app.py — 储能电芯安全诊断可视化大屏 (Streamlit)
 功能：
 1. 顶部 Metric 卡片：当前最高温电芯 / 最大单体压差 / AI 风险等级 / 异常电芯数
 2. Plotly 多串电芯电压/温度时序 + 故障红色标记点 + 通讯离线灰色阴影
-3. 侧边栏：灵敏度调节、时间窗口、故障注入演示（热失控前兆/通讯中断/毛刺）
+3. 侧边栏：检测严格度调节、时间窗口、故障注入演示（热失控前兆/通讯中断/毛刺）
 4. 报告导出：JSON / Markdown / PDF
 """
 
@@ -288,16 +288,17 @@ if scenario == "热失控前兆注入（B0005, 3.5°C/min）" and meta_inject:
     inj = scored[
         (scored["cell_id"] == meta_inject["cell_id"])
         & (scored["level"] >= 2)
+        & (scored["dtdt_sustained"])
         & (scored["timestamp"] >= meta_inject["t_start"])
     ]
     if not inj.empty:
-        lead_min = (float(inj["timestamp"].min()) - meta_inject["t_start"]) / 60.0
+        delay_min = (float(inj["timestamp"].min()) - meta_inject["t_start"]) / 60.0
         st.success(
-            f"🎯 检测器在注入后 **{lead_min:.1f} 分钟** 发出二级预警（疑似内短路/热失控前兆），"
-            f"早于 60°C 绝对温度阈值——提前量验证成功。"
+            f"🎯 检测器在注入后 **{delay_min:.1f} 分钟** 发出温升二级预警"
+            f"（检出延迟，不是相对 60°C 绝对温度阈值的提前量）。"
         )
     else:
-        st.warning("当前参数下未触发二级预警，可尝试调低灵敏度或延长注入时长。")
+        st.warning("当前参数下未触发温升二级预警，可尝试调低检测严格度（sensitivity）或延长注入时长。")
 
 # --------------------------------------------------------------------- #
 # Tabs

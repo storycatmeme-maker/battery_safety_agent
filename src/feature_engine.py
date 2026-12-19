@@ -37,6 +37,8 @@ FEATURE_UNITS: Dict[str, Tuple[str, str]] = {
     "pack_spread_T": ("°C", "组内温度极差（滑动窗口内 Tmax-Tmin），散热一致性"),
     "pack_spread_V": ("V", "组内电压极差（滑动窗口内 Vmax-Vmin），一致性发散"),
     "c_rate": ("1/h", "电流倍率 I/Cn，工况上下文"),
+    "pack_median_V": ("V", "同一时刻组内单体电压中位数，用作 SOC/电压平台门控"),
+    "pack_dV_dt": ("V/min", "组内中位电压变化率，用于识别电压平台与充放电拐点区"),
     "relax_dV_dt": ("V/min", "充电结束静置段内的端电压变化率（微短路/析锂敏感指标）"),
     "relax_slope_dev": ("V/min", "松弛斜率相对组内中位数的偏离度（一致性视角）"),
 }
@@ -126,6 +128,20 @@ class BatteryFeatureExtractor:
             .merge(spread_v.reset_index(), on="timestamp", how="left")
             .merge(spread_t.reset_index(), on="timestamp", how="left")
         )
+        df["pack_median_V"] = df["_med_v"]
+        # 组内中位电压变化率：用于区分平坦电压平台与陡峭低/高 SOC 拐点。
+        pack_slope = (
+            df[["timestamp", "pack_median_V"]]
+            .drop_duplicates("timestamp")
+            .sort_values("timestamp")
+            .copy()
+        )
+        pack_dt = pack_slope["timestamp"].diff()
+        pack_dv = pack_slope["pack_median_V"].diff()
+        pack_slope["pack_dV_dt"] = (pack_dv / pack_dt * 60.0).where(
+            pack_dt <= self.max_slope_gap_s
+        )
+        df = df.merge(pack_slope[["timestamp", "pack_dV_dt"]], on="timestamp", how="left")
         df["delta_V"] = df["voltage"] - df["_med_v"]
         df["delta_T"] = df["temp"] - df["_med_t"]
 
@@ -170,7 +186,7 @@ class BatteryFeatureExtractor:
 
         out_cols = [
             "timestamp", "cell_id", "cycle", "phase", "regime",
-            "voltage", "current", "temp", "c_rate",
+            "voltage", "current", "temp", "c_rate", "pack_median_V", "pack_dV_dt",
             "dT_dt", "delta_V", "delta_T", "pack_spread_T", "pack_spread_V",
             "relax_dV_dt", "relax_slope_dev",
         ]

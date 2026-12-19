@@ -4,7 +4,7 @@ skill_entry.py — 标准化 Skill / Tool 调度入口
 任何 Agent 工作流系统都可以通过统一接口调用本技能：
 
     result = run_safety_inspection_skill(data_path="data/processed/nasa_pack_demo.csv",
-                                         sensitivity=0.95,
+                                         sensitivity=0.99,
                                          out_format="json")
 
 返回标准 JSON 结构，包含：
@@ -12,7 +12,7 @@ skill_entry.py — 标准化 Skill / Tool 调度入口
   root_cause_prediction / events / data_quality / meta
 
 命令行用法：
-    python skill_entry.py --data <csv> --sensitivity 0.95 --format json|md|pdf --outdir reports
+    python skill_entry.py --data <csv> --sensitivity 0.99 --format json|md|pdf --outdir reports
 """
 
 from __future__ import annotations
@@ -66,7 +66,7 @@ def run_safety_inspection_skill(
     参数
     ----
     data_path      : 长表 CSV 路径（字段 timestamp/cell_id/voltage/current/temp）或 DataFrame
-    sensitivity    : 检测灵敏度 [0,1]，默认 0.95
+    sensitivity    : 检测严格度/基线分位点 (0,1]，越高阈值越高、告警越保守，默认 0.99
     out_format     : 输出形态，'json' | 'md' | 'pdf' | 'none'
     out_dir        : 输出目录（None 则不落盘）
     nominal_capacity_ah : 电芯标称容量 [Ah]
@@ -133,7 +133,7 @@ def main(argv: Optional[list] = None) -> int:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--data", required=True, help="长表 CSV 路径")
-    parser.add_argument("--sensitivity", type=float, default=0.99, help="检测灵敏度 [0,1]")
+    parser.add_argument("--sensitivity", type=float, default=0.99, help="检测严格度/基线分位点 (0,1]，越高越严格")
     parser.add_argument("--format", choices=["json", "md", "pdf", "none"], default="json")
     parser.add_argument("--outdir", default="reports", help="输出目录")
     parser.add_argument("--capacity", type=float, default=2.0, help="电芯标称容量 [Ah]")

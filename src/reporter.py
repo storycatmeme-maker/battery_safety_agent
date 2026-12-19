@@ -50,18 +50,64 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
+def _warning_mechanisms(summary: Dict[str, Any]) -> set[str]:
+    """汇总触发机理；优先使用 detector 的 summary，缺失时回退到事件明细。"""
+    mechanisms = {
+        str(m) for m in (summary.get("warning_mechanisms") or []) if m
+    }
+    for event in summary.get("events", []):
+        if event.get("level", 0) >= 2:
+            mechanisms.update(str(m) for m in (event.get("mechanisms") or []) if m)
+    return mechanisms
+
+
 def predict_root_cause(
     summary: Dict[str, Any], quality: Dict[str, Any]
 ) -> str:
-    """基于检测结果的机理归因（规则化、可解释）。"""
+    """基于检测结果与触发机理的归因（规则化、可解释，拒绝张冠李戴）。"""
     events = summary.get("events", [])
     level2 = [e for e in events if e.get("level", 0) >= 2]
     if level2:
-        cells = ",".join(sorted({e["cell_id"] for e in level2}))
-        return (
-            f"疑似内短路/热失控前兆（电芯 {cells} 温升斜率持续异常，"
-            "建议立即停机隔离并复核 BMS 告警）"
+        mechanisms = _warning_mechanisms(summary)
+        all_cells = sorted({str(e["cell_id"]) for e in level2})
+        thermal_cells = sorted(
+            {
+                str(e["cell_id"])
+                for e in level2
+                if "thermal" in (e.get("mechanisms") or [])
+            }
         )
+        voltage_cells = sorted(
+            {
+                str(e["cell_id"])
+                for e in level2
+                if "voltage" in (e.get("mechanisms") or [])
+            }
+        )
+        # 兼容只有 summary.warning_mechanisms、事件无 mechanisms 的旧调用方
+        if not thermal_cells and "thermal" in mechanisms:
+            thermal_cells = all_cells
+        if not voltage_cells and "voltage" in mechanisms:
+            voltage_cells = all_cells
+
+        parts: List[str] = []
+        if thermal_cells or "thermal" in mechanisms:
+            cells = ",".join(thermal_cells or all_cells)
+            parts.append(f"电芯 {cells} 温升斜率持续异常")
+        if voltage_cells or "voltage" in mechanisms:
+            cells = ",".join(voltage_cells or all_cells)
+            parts.append(f"电芯 {cells} 压差持续异常（需结合低 SOC/电压平台复核）")
+        if not parts:
+            parts.append(f"电芯 {','.join(all_cells)} 物理规则持续异常")
+
+        if thermal_cells or "thermal" in mechanisms:
+            conclusion = "疑似内短路/热失控前兆"
+        elif voltage_cells or "voltage" in mechanisms:
+            conclusion = "疑似严重电芯一致性发散（内阻异常/析锂可能）"
+        else:
+            conclusion = "疑似严重电芯异常"
+        return f"{conclusion}（{'；'.join(parts)}；建议立即停机隔离并复核 BMS 告警）"
+
     abnormal = summary.get("abnormal_cells_list", [])
     if abnormal:
         worst = max(abnormal, key=lambda c: (c.get("level", 0), c.get("n_alert_samples", 0)))
@@ -83,9 +129,19 @@ def build_recommendations(summary: Dict[str, Any]) -> List[str]:
     recs: List[str] = []
     abnormal = summary.get("abnormal_cells_list", [])
     level2 = [e for e in summary.get("events", []) if e.get("level", 0) >= 2]
+    mechanisms = _warning_mechanisms(summary) if level2 else set()
     if level2:
         recs.append("立即对相关电芯所在模组执行停机隔离，并进行 HPPC 内阻复测与外观检查。")
-        recs.append("将 BMS 温升斜率告警阈值下调并加入联锁保护逻辑。")
+        if "thermal" in mechanisms:
+            recs.append(
+                "复核温度采样、散热风道与 BMS 温升斜率联锁逻辑；结合工况重新标定 dT/dt 下限。"
+            )
+        if "voltage" in mechanisms:
+            recs.append(
+                "复核压差最严重电芯的容量/内阻、连接扭矩与均衡状态，并确认告警是否落在低 SOC 电压拐点区。"
+            )
+        if not mechanisms:
+            recs.append("复核 BMS 告警记录与故障录波，确认触发机理后再调整保护参数。")
     if abnormal:
         cells = [c["cell_id"] for c in abnormal]
         recs.append(f"对 {','.join(cells)} 安排电芯一致性复核（容量/内阻），缩短巡检周期至原计划的一半。")
@@ -111,7 +167,7 @@ class BatterySafetyReporter:
             "generated_at": _now_iso(),
             "meta": {
                 "data_path": meta.get("data_path"),
-                "sensitivity": meta.get("sensitivity", 0.95),
+                "sensitivity": meta.get("sensitivity", 0.99),
                 "model": "IsolationForest + 动态3σ规则双引擎",
                 "n_cells": meta.get("n_cells", quality.get("n_cells")),
                 "n_samples": meta.get("n_samples", quality.get("n_samples_total")),
@@ -150,7 +206,7 @@ class BatterySafetyReporter:
         lines.append(f"- 生成时间：{report['generated_at']}")
         lines.append(f"- 数据来源：{m.get('data_path', '-')}")
         lines.append(f"- 电芯数量：{m.get('n_cells', '-')}　样本数：{m.get('n_samples', '-')}")
-        lines.append(f"- 灵敏度：{m.get('sensitivity', '-')}　模型：{m.get('model', '-')}")
+        lines.append(f"- 检测严格度（基线分位点）：{m.get('sensitivity', '-')}　模型：{m.get('model', '-')}")
         lines.append("")
         lines.append("## 一、总体结论")
         lines.append("")
@@ -252,7 +308,7 @@ class BatterySafetyReporter:
                 f"生成时间：{report['generated_at']}<br/>"
                 f"数据来源：{m.get('data_path', '-')}<br/>"
                 f"电芯数：{m.get('n_cells', '-')}　样本数：{m.get('n_samples', '-')}　"
-                f"灵敏度：{m.get('sensitivity', '-')}",
+                f"检测严格度（基线分位点）：{m.get('sensitivity', '-')}",
                 body_style,
             )
         )

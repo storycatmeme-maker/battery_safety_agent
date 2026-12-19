@@ -9,7 +9,11 @@ from src.feature_engine import FEATURE_UNITS, BatteryFeatureExtractor
 
 def test_feature_units_metadata():
     assert "dT_dt" in FEATURE_UNITS and "delta_V" in FEATURE_UNITS
+    assert "pack_median_V" in FEATURE_UNITS
+    assert "pack_dV_dt" in FEATURE_UNITS
     assert FEATURE_UNITS["dT_dt"][0] == "°C/min"
+    assert FEATURE_UNITS["pack_median_V"][0] == "V"
+    assert FEATURE_UNITS["pack_dV_dt"][0] == "V/min"
 
 
 def test_dT_dt_sign_by_regime(cleaned_pack):
@@ -36,6 +40,7 @@ def test_delta_v_median_deviation():
     c1 = feats[feats["cell_id"] == "C1"]
     assert abs(c2["delta_V"].mean() - 0.1) < 1e-9
     assert abs(c1["delta_V"].mean()) < 1e-9
+    assert abs(feats["pack_median_V"].mean() - 3.8) < 1e-9
 
 
 def test_pack_spread_positive():

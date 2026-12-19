@@ -14,27 +14,34 @@ anomaly_model.py — 双重判定算法引擎
 
 综合判定
 --------
-- 二级预警（疑似内短路/热失控前兆）：AI 分数超标 且 物理规则持续 >= 3 个采样周期
-- 一级关注：AI 或物理规则单侧触发（未持续）
+- 二级预警（可动作）：物理规则持续 >= 3 个连续采样周期；AI 不参与否决
+  * 温升机理：dT_dt 持续超过动态 3σ 包络且超过硬下限
+  * 压差机理：|delta_V| 持续超过动态包络且超过硬阈值，并在有效电压平台区
+- 一级关注：AI 异常或物理规则单侧触发（未满足持续/硬阈值条件）
 - 0 级：正常
-输出触发时间戳与电芯编号。
+输出触发时间戳、电芯编号与触发机理。
 
 参数
 ----
-sensitivity         : 灵敏度 [0,1]，越高越敏感（默认 0.95）
-contamination       : IsolationForest 污染率（默认 0.05）
-rule_sigma          : 物理规则 σ 倍数（默认 3.0）
-min_sustain_samples : 持续触发判定窗口（默认 3）
-warmup_samples      : 训练基线样本数（取最早的健康数据，默认 2000）
-rule_window         : 滚动包络窗口（样本数，默认 600）
-rule_min_period     : 滚动包络最小样本数（默认 120）
-min_voltage_spread_v: 压差规则绝对下限 [V]（默认 0.02）
+sensitivity           : 基线分位点/检测严格度 (0,1]；越高阈值越高、告警越保守（默认 0.99）
+contamination         : IsolationForest 污染率（默认 0.05）
+rule_sigma            : 物理规则 σ 倍数（默认 3.0）
+min_sustain_samples   : 持续触发判定窗口（默认 3 个连续采样周期）
+warmup_samples        : 训练基线样本数（取最早的健康数据，默认 12000）
+rule_window           : 滚动包络窗口（样本数，默认 1200）
+rule_min_period       : 滚动包络最小样本数（默认 240）
+min_voltage_spread_v  : 压差动态包络的绝对下限 [V]（默认 0.05）
+dv_floor_v            : 二级压差预警硬阈值 [V]（默认 0.10）
+dv_min_pack_voltage_v : 压差判据的最低单体/组内中位电压 [V]（默认 3.3；NMC/LCO 平台区下限）
+dv_max_pack_voltage_v : 压差判据的最高单体/组内中位电压 [V]（默认 4.15；NMC/LCO 平台区上限）
+dv_max_pack_slope_v_per_min : 平台区允许的组内中位电压变化率上限 [V/min]（默认 0.03）
+dv_rest_settle_s       : 静置后等待稳定再比较压差的时间 [s]（默认 120）
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
@@ -60,6 +67,7 @@ class DetectionEvent:
     dT_dt: float
     delta_V: float
     duration_samples: int
+    mechanisms: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -71,6 +79,7 @@ class DetectionEvent:
             "dT_dt": round(float(self.dT_dt), 4),
             "delta_V": round(float(self.delta_V), 4),
             "duration_samples": int(self.duration_samples),
+            "mechanisms": list(self.mechanisms),
         }
 
 
@@ -88,6 +97,10 @@ class HybridAnomalyDetector:
         rule_min_period: int = 240,
         min_voltage_spread_v: float = 0.05,
         dv_floor_v: float = 0.10,
+        dv_min_pack_voltage_v: float = 3.3,
+        dv_max_pack_voltage_v: float | None = 4.15,
+        dv_max_pack_slope_v_per_min: float | None = 0.03,
+        dv_rest_settle_s: float = 120.0,
         dtdt_floor_cmin: float = 2.0,
         transition_suppress_s: float = 30.0,
         merge_gap_s: float = 120.0,
@@ -104,6 +117,10 @@ class HybridAnomalyDetector:
         self.rule_min_period = rule_min_period
         self.min_voltage_spread_v = min_voltage_spread_v
         self.dv_floor_v = dv_floor_v
+        self.dv_min_pack_voltage_v = dv_min_pack_voltage_v
+        self.dv_max_pack_voltage_v = dv_max_pack_voltage_v
+        self.dv_max_pack_slope_v_per_min = dv_max_pack_slope_v_per_min
+        self.dv_rest_settle_s = dv_rest_settle_s
         self.dtdt_floor_cmin = dtdt_floor_cmin
         self.transition_suppress_s = transition_suppress_s
         self.merge_gap_s = merge_gap_s
@@ -141,7 +158,7 @@ class HybridAnomalyDetector:
         base_raw = -self._model.decision_function(Xs)
         # 归一化区间取 [P0.1, P99.9] 而不是 [P1, P99]：
         # 若区间与阈值分位点重合（如都用 99），阈值会饱和到 1.0，
-        # 导致 AI 引擎在严格模式下永久失效（实测灵敏度 0.99 时 ai_flag 恒为 0）。
+        # 导致 AI 引擎在严格模式下永久失效（实测严格度 0.99 时 ai_flag 恒为 0）。
         self.ai_lo_ = float(np.percentile(base_raw, 0.1))
         self.ai_hi_ = float(np.percentile(base_raw, 99.9))
         span = self.ai_hi_ - self.ai_lo_
@@ -178,40 +195,79 @@ class HybridAnomalyDetector:
         df["suppressed"] = self._transition_suppression(df)
         ai_eff = df["ai_flag"].to_numpy() & ~df["suppressed"].to_numpy()
 
-        # ---- 物理规则引擎：动态 3-Sigma 包络（逐电芯滚动） ----
+        # ---- 物理规则引擎：动态 3-Sigma 包络（逐电芯、逐工况，shift(1) 避免当前样本抬高自身包络） ----
         grp = df.groupby(["cell_id", "regime"], sort=False)
         dtdt_mean = grp["dT_dt"].transform(
-            lambda s: s.rolling(self.rule_window, min_periods=self.rule_min_period).mean()
+            lambda s: s.shift(1).rolling(self.rule_window, min_periods=self.rule_min_period).mean()
         )
         dtdt_std = grp["dT_dt"].transform(
-            lambda s: s.rolling(self.rule_window, min_periods=self.rule_min_period).std()
+            lambda s: s.shift(1).rolling(self.rule_window, min_periods=self.rule_min_period).std()
         )
-        dv_mean = grp["delta_V"].transform(
-            lambda s: s.rolling(self.rule_window, min_periods=self.rule_min_period).mean()
+
+        # 先为持续计数/静置时长准备连续段 ID（跨电芯/循环/相/工况/断点重置）。
+        df["_sustain_seg"] = self._continuity_group_ids(df)
+
+        # 压差只在有效电压平台区比较，避免低/高 SOC 拐点与静置弛豫天然放大 ΔV：
+        #   - 异常电芯自身电压与组内中位电压均在平台窗口内；
+        #   - 组内中位电压变化率不处于充/放电拐点；
+        #   - 静置段需经过 settle 时间，避免刚停充/停放的极化弛豫。
+        dv_context_ok = pd.Series(True, index=df.index)
+        if self.dv_min_pack_voltage_v is not None:
+            vmin = float(self.dv_min_pack_voltage_v)
+            vmax = (
+                float(self.dv_max_pack_voltage_v)
+                if self.dv_max_pack_voltage_v is not None
+                else np.inf
+            )
+            if "voltage" in df.columns:
+                v_cell = pd.to_numeric(df["voltage"], errors="coerce")
+                dv_context_ok &= ((v_cell >= vmin) & (v_cell <= vmax)).fillna(False)
+            if "pack_median_V" in df.columns:
+                v_pack = pd.to_numeric(df["pack_median_V"], errors="coerce")
+                dv_context_ok &= ((v_pack >= vmin) & (v_pack <= vmax)).fillna(False)
+        if "pack_dV_dt" in df.columns and self.dv_max_pack_slope_v_per_min is not None:
+            slope = pd.to_numeric(df["pack_dV_dt"], errors="coerce").abs()
+            dv_context_ok &= (slope <= float(self.dv_max_pack_slope_v_per_min)).fillna(False)
+        if self.dv_rest_settle_s and self.dv_rest_settle_s > 0 and "regime" in df.columns:
+            seg_start = df.groupby("_sustain_seg", sort=False)["timestamp"].transform("min")
+            time_in_seg = df["timestamp"] - seg_start
+            dv_context_ok &= (
+                (df["regime"].astype(str) != "rest")
+                | (time_in_seg >= float(self.dv_rest_settle_s))
+            )
+
+        # 被上下文门控排除的样本不参与压差包络统计，避免把电压拐点学进基线。
+        df["_dv_for_envelope"] = df["delta_V"].where(dv_context_ok)
+        grp_dv = df.groupby(["cell_id", "regime"], sort=False)
+        dv_mean = grp_dv["_dv_for_envelope"].transform(
+            lambda s: s.shift(1).rolling(self.rule_window, min_periods=self.rule_min_period).mean()
         )
-        dv_std = grp["delta_V"].transform(
-            lambda s: s.rolling(self.rule_window, min_periods=self.rule_min_period).std()
+        dv_std = grp_dv["_dv_for_envelope"].transform(
+            lambda s: s.shift(1).rolling(self.rule_window, min_periods=self.rule_min_period).std()
         )
 
         std_ok = dtdt_std.fillna(0.0) > 1e-9
         # 温升异常：仅判正向（升温），且需超过物理下限（热失控前兆方向），
-        # 消除放电降温/工况切换导致的负向误报
+        # 消除放电降温/工况切换导致的负向误报。
         rule_dtdt = (
             (df["dT_dt"] > dtdt_mean + self.rule_sigma * dtdt_std)
             & std_ok
             & (df["dT_dt"] > self.dtdt_floor_cmin)
         )
-        dv_limit = np.maximum(self.min_voltage_spread_v, dv_std * self.rule_sigma)
-        rule_dv = (df["delta_V"] > dv_mean + dv_limit) | (df["delta_V"] < dv_mean - dv_limit)
-        rule_flag = rule_dtdt | rule_dv
+        dv_limit = np.maximum(self.min_voltage_spread_v, dv_std.fillna(0.0) * self.rule_sigma)
+        dv_raw = (df["delta_V"] > dv_mean + dv_limit) | (
+            df["delta_V"] < dv_mean - dv_limit
+        )
+        rule_dv = dv_raw & dv_context_ok
+        df["dv_context_gated"] = (dv_raw & ~dv_context_ok).fillna(False)
         suppress_np = df["suppressed"].to_numpy()
         df["rule_dtdt_flag"] = (rule_dtdt.to_numpy() & ~suppress_np)
         df["rule_dv_flag"] = (rule_dv.to_numpy() & ~suppress_np)
-        rule_eff = rule_flag.to_numpy() & ~df["suppressed"].to_numpy()
+        rule_eff = (rule_dtdt | rule_dv).to_numpy() & ~suppress_np
         df["rule_flag"] = rule_eff
 
-        # ---- 持续触发判定（≥3 个采样周期，按电芯） ----
-        grp_eff = df.groupby("cell_id", sort=False)
+        # ---- 持续触发判定（连续采样段内 ≥3 个采样周期；跨循环/工况/断点重置） ----
+        grp_eff = df.groupby("_sustain_seg", sort=False)
         sustain_any = grp_eff["rule_flag"].transform(
             lambda s: s.rolling(self.min_sustain_samples, min_periods=1).sum()
         )
@@ -229,10 +285,8 @@ class HybridAnomalyDetector:
         # 二级预警（物理机理判据，AI 不参与否决）：
         #   a) 温升速率持续超出动态包络且超过物理下限 -> 疑似内短路/热失控前兆
         #   b) 单体压差持续超包络且超过硬阈值 -> 疑似严重内阻发散/析锂
-        #   ★ 设计说明：AI（隔离森林）擅长发现“未知模式”，但对“单特征突变”不敏感，
-        #     若强制要求 AI 与物理规则同时成立，会造成漏报（实测：注入热失控前兆时
-        #     AI 分数 0.80 < 阈值 1.00，物理规则已 86% 命中却被否决）。
-        #     因此二级预警只看物理机理判据，AI 用于发现未知异常（一级关注）。
+        #   ★ 设计说明：AI 用于发现未知模式（一级关注）；若强制 AI 与物理规则同时
+        #     成立，单特征突变会被否决，造成漏报。
         severe_dt = df["dtdt_sustained"].to_numpy()
         severe_dv = df["dv_sustained"].to_numpy() & (
             df["delta_V"].abs().to_numpy() > self.dv_floor_v
@@ -242,6 +296,8 @@ class HybridAnomalyDetector:
         level = np.where(level2, LEVEL_WARNING, np.where(level1, LEVEL_WATCH, LEVEL_NORMAL))
         df["level"] = level
         df["is_alert"] = df["level"] >= LEVEL_WATCH
+        # 不把内部辅助列暴露给下游（保留 dv_context_gated 供审计）
+        df.drop(columns=["_dv_for_envelope", "_sustain_seg"], inplace=True, errors="ignore")
         return df
 
     def summarize(self, result: pd.DataFrame) -> Dict[str, Any]:
@@ -304,6 +360,32 @@ class HybridAnomalyDetector:
     # ------------------------------------------------------------------ #
     # 内部
     # ------------------------------------------------------------------ #
+    def _continuity_group_ids(self, df: pd.DataFrame) -> pd.Series:
+        """为持续计数生成连续段 ID：跨电芯/循环/相/工况/时间断点不连续计数。"""
+        seg = np.zeros(len(df), dtype=np.int64)
+        offset = 0
+        for _, g in df.groupby("cell_id", sort=False):
+            ts = g["timestamp"].to_numpy(dtype=float)
+            n = len(g)
+            if n == 0:
+                continue
+            dt = np.diff(ts, prepend=ts[0])
+            pos = dt[dt > 0]
+            med_dt = float(np.median(pos)) if len(pos) else 0.0
+            gap_threshold = max(3.0 * med_dt, 30.0) if med_dt > 0 else 30.0
+            new_seg = np.zeros(n, dtype=bool)
+            new_seg[0] = True
+            if n > 1:
+                new_seg[1:] = dt[1:] > gap_threshold
+                for col in ("cycle", "phase", "regime"):
+                    if col in g.columns:
+                        arr = g[col].to_numpy()
+                        new_seg[1:] |= arr[1:] != arr[:-1]
+            cum = np.cumsum(new_seg)
+            seg[g.index.to_numpy()] = cum + offset
+            offset += int(cum[-1]) + 1
+        return pd.Series(seg, index=df.index, name="_sustain_seg")
+
     def _transition_suppression(self, df: pd.DataFrame) -> np.ndarray:
         """标记工况切换后 transition_suppress_s 秒内的样本（该窗口不参与告警判定）。"""
         out = np.zeros(len(df), dtype=bool)
@@ -348,6 +430,18 @@ class HybridAnomalyDetector:
             for s, e in runs:
                 seg = g.iloc[s : e + 1]
                 peak = seg.loc[seg["anomaly_score"].idxmax()]
+                mechanisms: List[str] = []
+                if bool(seg["dtdt_sustained"].any()):
+                    mechanisms.append("thermal")
+                if bool(
+                    (seg["dv_sustained"] & (seg["delta_V"].abs() > self.dv_floor_v)).any()
+                ):
+                    mechanisms.append("voltage")
+                if not mechanisms:
+                    if bool(seg["rule_sustained"].any()):
+                        mechanisms.append("rule")
+                    if "ai_flag" in seg.columns and bool(seg["ai_flag"].any()):
+                        mechanisms.append("ai")
                 events.append(
                     DetectionEvent(
                         cell_id=str(cid),
@@ -358,6 +452,7 @@ class HybridAnomalyDetector:
                         dT_dt=float(peak["dT_dt"]),
                         delta_V=float(peak["delta_V"]),
                         duration_samples=int(e - s + 1),
+                        mechanisms=mechanisms,
                     )
                 )
         events.sort(key=lambda ev: (-ev.level, ev.timestamp))
@@ -367,11 +462,18 @@ class HybridAnomalyDetector:
 def run_hybrid_detection(
     features: pd.DataFrame,
     sensitivity: float = 0.99,
-    warmup_samples: int = 2000,
+    warmup_samples: int | None = None,
     **kwargs: Any,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
-    """便捷函数：训练 + 评分 + 摘要，返回 (结果表, 摘要)。"""
-    det = HybridAnomalyDetector(sensitivity=sensitivity, warmup_samples=warmup_samples, **kwargs)
+    """便捷函数：训练 + 评分 + 摘要，返回 (结果表, 摘要)。
+
+    warmup_samples 为 None 时沿用 HybridAnomalyDetector 的默认值（12000），
+    避免便捷函数与类默认值不一致。
+    """
+    det_kwargs: Dict[str, Any] = {"sensitivity": sensitivity, **kwargs}
+    if warmup_samples is not None:
+        det_kwargs["warmup_samples"] = warmup_samples
+    det = HybridAnomalyDetector(**det_kwargs)
     det.fit(features)
     result = det.score(features)
     return result, det.summarize(result)

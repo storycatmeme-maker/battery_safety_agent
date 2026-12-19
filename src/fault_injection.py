@@ -7,7 +7,7 @@ fault_injection.py — 透明故障注入（演示与验证用）
 1. inject_thermal_precursor : 注入内短路/热失控前兆
    - 局部温升斜率叠加（默认 3.5 °C/min，持续 10 min）
    - 轻微电压跌落（微短路内阻效应）
-   - 返回 ground-truth 元数据，可用于量化“检测提前量”
+   - 返回 ground-truth 元数据，可用于量化“检出延迟”
 2. inject_comm_loss          : 模拟 BMS 通讯中断（置 NaN）
 3. inject_voltage_spikes     : 注入电压毛刺（验证预处理滤波）
 
