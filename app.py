@@ -47,13 +47,20 @@ def _discover_datasets() -> dict[str, Path]:
     found: dict[str, Path] = {}
     raw_dir = ROOT / "data" / "raw"
     if raw_dir.exists():
-        # 优先列出真机 1A 放电及其他已解码 CAN 数据（排除过短的静置片段仍可手动输入）
-        for p in sorted(raw_dir.glob("decoded_*.csv"), reverse=True):
-            if "discharge" in p.name:
-                found[f"真机 4S 台架放电 ({p.name})"] = p
-        for p in sorted(raw_dir.glob("decoded_*.csv"), reverse=True):
-            if "discharge" not in p.name:
-                found[f"真机 4S 台架数据 ({p.name})"] = p
+        def _bench_label(p: Path) -> str:
+            name = p.name.lower()
+            if "discharge" in name:
+                return f"真机 1.0A 放电 ({p.stem.replace('decoded_', '')})"
+            if "disconnect" in name:
+                return f"真机 CAN 断线测试 ({p.stem.replace('decoded_', '')}·观测)"
+            if "rest" in name:
+                return f"真机 60s 静置基线 ({p.stem.replace('decoded_', '')}·观测)"
+            return f"真机台架数据 ({p.name})"
+
+        raw_files = sorted(raw_dir.glob("decoded_*.csv"), reverse=True)
+        raw_files.sort(key=lambda p: (0 if "discharge" in p.name else 1 if "disconnect" in p.name else 2))
+        for p in raw_files:
+            found[_bench_label(p)] = p
     for label, rel in (
         ("NASA PCoE 演示集 (nasa_pack_demo.csv)", "data/processed/nasa_pack_demo.csv"),
         ("NASA PCoE 精简集 (nasa_pack_demo_small.csv)", "data/demo/nasa_pack_demo_small.csv"),
@@ -125,9 +132,40 @@ def run_pipeline(data_path: str, sensitivity: float, scenario: str,
             "（无独立单体温度），报告中的温差极差与局部散热一致性结论不具单体区分能力。"
         )
     detector = HybridAnomalyDetector(sensitivity=sensitivity)
-    detector.fit(feats)
-    scored = detector.score(feats)
-    summary = detector.summarize(scored)
+    min_baseline = max(50, detector.warmup_samples // 10)
+    ai_paused = len(feats) < min_baseline
+    if ai_paused:
+        quality.warnings.append(
+            f"有效特征样本不足（{len(feats)} < {min_baseline}）：已自动降级为「短片段观测与数据质量审计模式」，"
+            "暂停 IsolationForest 基线训练与 AI 异常评分（BMS 本地硬件保护独立运行）。"
+        )
+        scored = feats.copy()
+        scored["anomaly_score"] = np.nan
+        scored["level"] = 0
+        scored["is_alert"] = False
+        scored["ai_flag"] = False
+        scored["rule_flag"] = False
+        scored["rule_sustained"] = False
+        scored["dtdt_sustained"] = False
+        scored["dv_sustained"] = False
+        base_status = (
+            "正常"
+            if quality.n_data_loss_events > 0
+            else "观测模式（基线样本不足，AI 评分暂停）"
+        )
+        summary = {
+            "pack_health_status": base_status,
+            "abnormal_cells_list": [],
+            "max_dT_dt": round(float(feats["dT_dt"].max()), 4) if len(feats) else 0.0,
+            "max_abs_delta_v": round(float(feats["delta_V"].abs().max()), 4) if len(feats) else 0.0,
+            "max_pack_spread_T": round(float(feats["pack_spread_T"].max()), 3) if len(feats) else 0.0,
+            "events": [],
+            "warning_mechanisms": [],
+        }
+    else:
+        detector.fit(feats)
+        scored = detector.score(feats)
+        summary = detector.summarize(scored)
 
     report = BatterySafetyReporter.build_report_dict(
         summary,
@@ -143,7 +181,8 @@ def run_pipeline(data_path: str, sensitivity: float, scenario: str,
     return {
         "cleaned": cleaned, "scored": scored, "summary": summary,
         "report": report, "quality": quality, "meta_inject": meta_inject,
-        "units": _units,
+        "units": _units, "ai_paused": ai_paused, "min_baseline": min_baseline,
+        "n_valid_feats": len(feats),
     }
 
 
@@ -184,6 +223,41 @@ def _loss_runs(cleaned: pd.DataFrame, min_dur_s: float = 5.0) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=["cell_id", "t0", "t1"])
 
 
+def _merge_intervals(runs: pd.DataFrame) -> list[tuple[float, float]]:
+    """合并多电芯重叠的通讯离线窗口，避免阴影重复叠加。"""
+    if runs.empty:
+        return []
+    pairs = sorted((float(r.t0), float(r.t1)) for r in runs.itertuples(index=False))
+    merged = [pairs[0]]
+    for s, e in pairs[1:]:
+        ps, pe = merged[-1]
+        if s <= pe + 1.0:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _insert_loss_breaks(d: pd.DataFrame) -> tuple[list[float], list[float], list[float]]:
+    """在 data_loss 断点处插入 NaN，让折线物理断开（直观体现“不伪造插值”）。"""
+    ts_in = d["timestamp"].to_numpy(dtype=float)
+    v_in = d["voltage"].to_numpy(dtype=float)
+    t_in = d["temp"].to_numpy(dtype=float)
+    dl_in = d["data_loss"].to_numpy(dtype=bool) if "data_loss" in d.columns else np.zeros(len(d), dtype=bool)
+    xs: list[float] = []
+    vs: list[float] = []
+    ts_out: list[float] = []
+    for i in range(len(d)):
+        if i > 0 and dl_in[i]:
+            xs.append(float(ts_in[i - 1]) + 1e-3)
+            vs.append(float("nan"))
+            ts_out.append(float("nan"))
+        xs.append(float(ts_in[i]))
+        vs.append(float(v_in[i]))
+        ts_out.append(float(t_in[i]))
+    return xs, vs, ts_out
+
+
 def plot_series(cleaned: pd.DataFrame, scored: pd.DataFrame, t0: float, t1: float) -> go.Figure:
     win = cleaned[(cleaned["timestamp"] >= t0) & (cleaned["timestamp"] <= t1)]
     alert = scored[(scored["level"] >= 1) & (scored["timestamp"] >= t0) & (scored["timestamp"] <= t1)]
@@ -194,28 +268,39 @@ def plot_series(cleaned: pd.DataFrame, scored: pd.DataFrame, t0: float, t1: floa
         vertical_spacing=0.05,
     )
     for cid in sorted(win["cell_id"].unique()):
-        d = _downsample(win[win["cell_id"] == cid])
+        d = _downsample(win[win["cell_id"] == cid].sort_values("timestamp"))
+        xs, vs, ts_vals = _insert_loss_breaks(d)
         fig.add_trace(
-            go.Scatter(x=d["timestamp"], y=d["voltage"], mode="lines",
-                       name=f"{cid}·V", legendgroup=cid, line=dict(width=1.2)),
+            go.Scatter(x=xs, y=vs, mode="lines", connectgaps=False,
+                       name=f"{cid}·V", legendgroup=cid, line=dict(width=1.4)),
             row=1, col=1,
         )
         fig.add_trace(
-            go.Scatter(x=d["timestamp"], y=d["temp"], mode="lines",
+            go.Scatter(x=xs, y=ts_vals, mode="lines", connectgaps=False,
                        name=f"{cid}·T", legendgroup=cid, showlegend=False,
-                       line=dict(width=1.2)),
+                       line=dict(width=1.4)),
             row=2, col=1,
         )
 
     # 通讯离线阴影（短时台架数据阈值 5s，长时数据阈值 60s）
     loss_min_s = 5.0 if (t1 - t0) <= 7200.0 else 60.0
-    for _cid, _t0, _t1 in _loss_runs(win, min_dur_s=loss_min_s).itertuples(index=False):
-        if _t1 < t0 or _t0 > t1:
-            continue
-        fig.add_vrect(x0=_t0, x1=_t1, fillcolor="grey", opacity=0.12,
-                      line_width=0, row=1, col=1)
-        fig.add_vrect(x0=_t0, x1=_t1, fillcolor="grey", opacity=0.12,
-                      line_width=0, row=2, col=1)
+    intervals = [
+        (max(_t0, t0), min(_t1, t1))
+        for _t0, _t1 in _merge_intervals(_loss_runs(win, min_dur_s=loss_min_s))
+        if _t1 >= t0 and _t0 <= t1
+    ]
+    for _t0, _t1 in intervals:
+        ann = f"通讯离线 ({_t1 - _t0:.1f}s · 未插值)" if len(intervals) <= 5 else None
+        vrect_kwargs = dict(fillcolor="grey", opacity=0.22, line_width=0)
+        if ann:
+            fig.add_vrect(
+                x0=_t0, x1=_t1, row=1, col=1,
+                annotation_text=ann, annotation_position="top left",
+                **vrect_kwargs,
+            )
+        else:
+            fig.add_vrect(x0=_t0, x1=_t1, row=1, col=1, **vrect_kwargs)
+        fig.add_vrect(x0=_t0, x1=_t1, row=2, col=1, **vrect_kwargs)
 
     # 告警标记：一级橙色三角 / 二级红色菱形
     if not alert.empty:
@@ -244,25 +329,48 @@ def plot_series(cleaned: pd.DataFrame, scored: pd.DataFrame, t0: float, t1: floa
     return fig
 
 
-def plot_features(scored: pd.DataFrame, t0: float, t1: float) -> go.Figure:
+def _break_on_gaps(d: pd.DataFrame, cols: tuple[str, ...]) -> tuple[list[float], dict[str, list[float]]]:
+    """当相邻时间间隔 > max(5s, 3×中位步长) 时插入 NaN，防止特征折线跨断线窗连线。"""
+    ts_in = d["timestamp"].to_numpy(dtype=float)
+    dt = np.diff(ts_in)
+    pos = dt[dt > 0]
+    med_dt = float(np.median(pos)) if len(pos) else 1.0
+    gap_lim = max(5.0, 3.0 * med_dt)
+    xs: list[float] = []
+    ys: dict[str, list[float]] = {c: [] for c in cols}
+    arrs = {c: d[c].to_numpy(dtype=float) for c in cols}
+    for i in range(len(d)):
+        if i > 0 and (ts_in[i] - ts_in[i - 1]) > gap_lim:
+            xs.append(float(ts_in[i - 1]) + 1e-3)
+            for c in cols:
+                ys[c].append(float("nan"))
+        xs.append(float(ts_in[i]))
+        for c in cols:
+            ys[c].append(float(arrs[c][i]))
+    return xs, ys
+
+
+def plot_features(scored: pd.DataFrame, t0: float, t1: float, ai_paused: bool = False) -> go.Figure:
     f = scored[(scored["timestamp"] >= t0) & (scored["timestamp"] <= t1)]
     has_relax = "relax_dV_dt" in f.columns and f["relax_dV_dt"].notna().any()
     rows = 4 if has_relax else 3
-    titles = ["温升速率 dT/dt (°C/min)", "中位数电压差 ΔV (V)", "AI 异常分数"]
+    ai_title = "AI 异常分数（短片段基线不足 · 评分已暂停）" if ai_paused else "AI 异常分数"
+    titles = ["温升速率 dT/dt (°C/min)", "中位数电压差 ΔV (V)", ai_title]
     if has_relax:
         titles.append("静置自松弛斜率 dV/dt (V/min)")
     fig = make_subplots(rows=rows, cols=1, shared_xaxes=True,
                         subplot_titles=tuple(titles), vertical_spacing=0.055)
     for cid in sorted(f["cell_id"].unique()):
-        d = _downsample(f[f["cell_id"] == cid])
-        fig.add_trace(go.Scatter(x=d["timestamp"], y=d["dT_dt"], mode="lines",
+        d = _downsample(f[f["cell_id"] == cid].sort_values("timestamp"))
+        xs, ys = _break_on_gaps(d, ("dT_dt", "delta_V", "anomaly_score"))
+        fig.add_trace(go.Scatter(x=xs, y=ys["dT_dt"], mode="lines", connectgaps=False,
                                  name=cid, legendgroup=cid, line=dict(width=1)),
                       row=1, col=1)
-        fig.add_trace(go.Scatter(x=d["timestamp"], y=d["delta_V"], mode="lines",
+        fig.add_trace(go.Scatter(x=xs, y=ys["delta_V"], mode="lines", connectgaps=False,
                                  name=cid, legendgroup=cid, showlegend=False,
                                  line=dict(width=1)),
                       row=2, col=1)
-        fig.add_trace(go.Scatter(x=d["timestamp"], y=d["anomaly_score"], mode="lines",
+        fig.add_trace(go.Scatter(x=xs, y=ys["anomaly_score"], mode="lines", connectgaps=False,
                                  name=cid, legendgroup=cid, showlegend=False,
                                  line=dict(width=1)),
                       row=3, col=1)
@@ -315,6 +423,7 @@ if run_btn or auto_init:
                                   t_start, duration_s)
         st.session_state["result"] = result
         st.session_state["scenario"] = scenario
+        st.session_state["data_path"] = str(data_path)
     except ValueError as exc:
         st.error(f"诊断未执行：{exc}")
         st.stop()
@@ -323,6 +432,9 @@ if "result" not in st.session_state:
     st.info("👈 请在左侧选择演示场景并点击「运行诊断」。")
     st.stop()
 
+if st.session_state.get("data_path") != str(data_path):
+    st.info(f"左侧已切换至 `{Path(data_path).name}`，点击「🚀 运行诊断」刷新图表与报告。")
+
 result = st.session_state["result"]
 cleaned = result["cleaned"]
 scored = result["scored"]
@@ -330,6 +442,7 @@ summary = result["summary"]
 report = result["report"]
 quality = result["quality"]
 meta_inject = result["meta_inject"]
+ai_paused = bool(result.get("ai_paused", False))
 
 # 自适应时间窗口：短时真机台架数据（<=2h）按秒浏览，长时老化集按小时浏览
 t_min, t_max = float(cleaned["timestamp"].min()), float(cleaned["timestamp"].max())
@@ -370,8 +483,15 @@ n_events = len(summary["events"])
 c1, c2, c3, c4 = st.columns(4)
 c1.metric("当前最高温电芯", hot_cell)
 c2.metric("当前最大单体压差 (V)", f"{max_spread:.3f}")
-c3.metric("AI 风险等级", risk)
-c4.metric("异常电芯 / 事件", f"{n_abnormal} / {n_events}")
+c3.metric("系统状态", risk)
+c4.metric("异常电芯 / 事件", "AI 暂停" if ai_paused else f"{n_abnormal} / {n_events}")
+
+if ai_paused:
+    st.warning(
+        f"⚠️ 当前片段有效样本为 **{result.get('n_valid_feats', 0)} 行**（低于无监督基线门槛 "
+        f"**{result.get('min_baseline', 1200)} 行**），已自动切换为**「短片段观测与数据质量审计模式」**："
+        "AI 评分已暂停、不伪造预测，保留完整物理特征（dT/dt、ΔV）、通讯断线标注与质量报告。"
+    )
 
 if SCENARIOS.get(st.session_state.get("scenario", "")) == "thermal" and meta_inject:
     inj = scored[
@@ -398,15 +518,15 @@ with tab1:
     st.plotly_chart(plot_series(cleaned, scored, t0, t1), use_container_width=True)
     with st.expander("图表说明"):
         st.markdown(
-            "- **红色菱形**：二级预警（AI 确认 + 温升规则持续 ≥3 周期）＝疑似内短路/热失控前兆\n"
+            "- **红色菱形**：二级预警（物理规则持续 ≥3 周期独立触发）＝温升异常或压差严重发散\n"
             "- **橙色三角**：一级关注（AI 或规则持续触发）＝一致性/内阻发散\n"
-            "- **灰色阴影**：通讯离线窗口（>5s 断点，系统不伪造插值）\n"
-            "- 注：B0007 在本数据集中放电截止较深（构造虚拟电池组的协议差异），"
-            "检测器将其识别为一致性偏差。"
+            "- **灰色阴影与断线**：通讯离线窗口（>5s 断点，折线物理断开，系统不伪造插值）\n"
+            "- 注：NASA 虚拟电池组中 B0007 放电截止较深，检测器将其识别为一致性偏差；"
+            "真机 4S 台架中 `C1` 为弱芯（~1300mAh），`C2–C4` 为正常芯（2000mAh）。"
         )
 
 with tab2:
-    st.plotly_chart(plot_features(scored, t0, t1), use_container_width=True)
+    st.plotly_chart(plot_features(scored, t0, t1, ai_paused=ai_paused), use_container_width=True)
     st.caption(
         "第 4 张图为**静置自松弛斜率**：只统计“充电结束→静置”600s 内的样本。"
         "健康电芯静置时端电压缓慢回落趋于稳定；若存在微短路/析锂，端电压会异常快速跌落"
