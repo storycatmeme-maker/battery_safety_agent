@@ -49,9 +49,15 @@ class BatteryFeatureExtractor:
 
     参数
     ----
-    nominal_capacity_ah : 电芯标称容量 [Ah]（用于 C 倍率，默认 2.0）
-    dtdt_smooth_window  : 温升速率平滑窗口（样本数，默认 5）
-    spread_rolling      : 极差滑动窗口（样本数，默认 12 ≈ 1 min @5s）
+    nominal_capacity_ah     : 电芯标称容量 [Ah]（用于 C 倍率，默认 2.0）
+    dtdt_smooth_window      : 温升速率基础平滑样本数（默认 5，配合采样周期换算物理窗）
+    spread_rolling          : 极差滑动窗口（样本数，默认 12 ≈ 1 min @5s）
+    max_slope_gap_s         : 计算斜率允许的最大相邻时间间隔 [s]（默认 30.0）
+    align_timestamp_s       : 跨电芯时间戳对齐网格 [s]（默认 1.0）
+    relax_window_s          : 充电后静置自松弛窗口 [s]（默认 600.0）
+    dtdt_min_window_s       : dT/dt 最小物理时间窗 [s]（默认 25.0，解耦 1Hz 高频采样）
+    dtdt_quant_ceiling_cmin : 单步温度量化跳变允许的最大假斜率上限 [°C/min]（默认 0.5）
+    dtdt_max_window_s       : 量化自适应扩窗上限 [s]（默认 120.0）
     """
 
     def __init__(
@@ -62,6 +68,9 @@ class BatteryFeatureExtractor:
         max_slope_gap_s: float = 30.0,
         align_timestamp_s: float = 1.0,
         relax_window_s: float = 600.0,
+        dtdt_min_window_s: float = 25.0,
+        dtdt_quant_ceiling_cmin: float = 0.5,
+        dtdt_max_window_s: float = 120.0,
     ) -> None:
         self.nominal_capacity_ah = nominal_capacity_ah
         self.dtdt_smooth_window = dtdt_smooth_window
@@ -69,6 +78,93 @@ class BatteryFeatureExtractor:
         self.max_slope_gap_s = max_slope_gap_s
         self.align_timestamp_s = align_timestamp_s
         self.relax_window_s = relax_window_s
+        self.dtdt_min_window_s = dtdt_min_window_s
+        self.dtdt_quant_ceiling_cmin = dtdt_quant_ceiling_cmin
+        self.dtdt_max_window_s = dtdt_max_window_s
+
+    @staticmethod
+    def _estimate_temp_resolution(temp: np.ndarray) -> float:
+        """估计单颗电芯温度传感器的量化步长 q [°C]。
+
+        浮点热电偶（如 NASA）去重排序后相邻差值通常 <0.01°C；
+        低分辨率整型 NTC（如 1°C/bit 或双 NTC 均值 0.5°C）则呈现离散阶梯。
+        """
+        finite = temp[np.isfinite(temp)]
+        if len(finite) < 2:
+            return 0.0
+        uniq = np.unique(np.round(finite, 4))
+        if len(uniq) < 2:
+            return 0.0
+        diffs = np.diff(uniq)
+        diffs = diffs[diffs > 1e-6]
+        if len(diffs) == 0:
+            return 0.0
+        return float(np.median(diffs))
+
+    def _compute_dtdt(self, df: pd.DataFrame) -> np.ndarray:
+        """同段隔离 + 物理时间窗 + 量化步长自适应的温升速率 dT/dt [°C/min]。
+
+        解决三个工程问题：
+        1. 段隔离：严格在同电芯×循环×相且无 >max_slope_gap_s 断点的连续段内计算，
+           防止平滑窗跨段/跨断点泄露；
+        2. 采样率解耦：用物理时间窗 eff_win_s（而非固定样本数），避免 1Hz 真机 BMS
+           的 5 样本窗口缩水为 5s；
+        3. 低分辨率量化防护：对 q >= 0.2°C 的离散 NTC 按 Tw >= 60*q/ceiling 自动扩窗
+           并用 max(span, eff_win_s) 分母保护段首，避免单步 0.5°C/1°C 跳变放大为
+           6~12°C/min 假温升。
+        """
+        out = np.zeros(len(df), dtype=float)
+        cell_q = {
+            cid: self._estimate_temp_resolution(g["temp"].to_numpy(dtype=float))
+            for cid, g in df.groupby("cell_id", sort=False)
+        }
+        seg_keys = ["cell_id"] + [c for c in ("cycle", "phase") if c in df.columns]
+        for key, g in df.groupby(seg_keys, sort=False):
+            cid = key[0] if isinstance(key, tuple) else key
+            idx = g.index.to_numpy()
+            ts = g["timestamp"].to_numpy(dtype=float)
+            temp = g["temp"].to_numpy(dtype=float)
+            n = len(ts)
+            if n < 2:
+                continue
+
+            dt = np.diff(ts)
+            bad_edge = (dt > self.max_slope_gap_s) | ~np.isfinite(temp[:-1]) | ~np.isfinite(temp[1:])
+            splits = np.flatnonzero(bad_edge) + 1
+            starts = np.concatenate(([0], splits))
+            ends = np.concatenate((splits, [n]))
+
+            q = cell_q.get(cid, 0.0)
+            quant_win_s = (
+                min(float(self.dtdt_max_window_s), 60.0 * q / float(self.dtdt_quant_ceiling_cmin))
+                if (self.dtdt_quant_ceiling_cmin and self.dtdt_quant_ceiling_cmin > 0 and q >= 0.2)
+                else 0.0
+            )
+
+            for s, e in zip(starts, ends):
+                t_sub = ts[s:e]
+                y_sub = temp[s:e]
+                m = len(t_sub)
+                if m < 2 or not np.isfinite(y_sub[0]):
+                    continue
+                vals = np.zeros(m, dtype=float)
+                pos_dt = np.diff(t_sub)
+                pos_dt = pos_dt[pos_dt > 0]
+                med_dt = float(np.median(pos_dt)) if len(pos_dt) else 1.0
+                eff_win_s = max(
+                    float(self.dtdt_min_window_s),
+                    float(self.dtdt_smooth_window) * med_dt,
+                    quant_win_s,
+                )
+                left = 0
+                for i in range(1, m):
+                    while left < i - 1 and (t_sub[i] - t_sub[left + 1]) >= eff_win_s:
+                        left += 1
+                    span = t_sub[i] - t_sub[left]
+                    if span > 0:
+                        vals[i] = (y_sub[i] - y_sub[left]) / max(span, eff_win_s) * 60.0
+                out[idx[s:e]] = vals
+        return out
 
     def extract(
         self, cleaned: pd.DataFrame, use_valid_only: bool = True
@@ -101,18 +197,8 @@ class BatteryFeatureExtractor:
         # 1) C 倍率
         df["c_rate"] = df["current"] / self.nominal_capacity_ah
 
-        # 2) 温升速率 dT/dt [°C/min]（同一电芯、同一循环、同一相内做一阶差分 + 平滑）
-        #    ★ 必须在同段内差分：多段数据拼接时，段与段之间存在时间跳变，
-        #      跨段差分会产生 ±7°C/min 的假温升（实测：三颗电芯在拼接点同时“跳温”1°C），
-        #      从而造成“热失控前兆”误报。
-        seg_keys = ["cell_id"] + [c for c in ("cycle", "phase") if c in df.columns]
-        dT = df.groupby(seg_keys, sort=False)["temp"].diff()
-        dt = df.groupby(seg_keys, sort=False)["timestamp"].diff()
-        dT_dt = (dT / dt * 60.0).where(dt <= self.max_slope_gap_s).fillna(0.0)
-        df["dT_dt"] = (
-            dT_dt.groupby(df["cell_id"])
-            .transform(lambda s: s.rolling(self.dtdt_smooth_window, min_periods=1).mean())
-        )
+        # 2) 温升速率 dT/dt [°C/min]（同段隔离 + 物理时间窗 + 量化步长自适应）
+        df["dT_dt"] = self._compute_dtdt(df)
 
         # 3) 组内中位数偏离（同一时间戳下跨电芯取中位数）
         pivot_v = df.pivot_table(index="timestamp", columns="cell_id", values="voltage", aggfunc="first")

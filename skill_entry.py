@@ -86,6 +86,18 @@ def run_safety_inspection_skill(
     extractor = BatteryFeatureExtractor(nominal_capacity_ah=nominal_capacity_ah)
     features, units = extractor.extract(cleaned)
 
+    # 护栏：多电芯共享同一包温/板温 NTC 时，披露无独立单体温度区分能力
+    if (
+        quality.n_cells >= 2
+        and len(features)
+        and "pack_spread_T" in features.columns
+        and float(features["pack_spread_T"].max()) == 0.0
+    ):
+        quality.warnings.append(
+            "各电芯温度在所有时刻完全一致（pack_spread_T=0）：疑似共享包温/板温 NTC"
+            "（无独立单体温度），报告中的温差极差与局部散热一致性结论不具单体区分能力。"
+        )
+
     # ---- 3. 双引擎检测 ----
     detector = HybridAnomalyDetector(sensitivity=sensitivity)
     detector.fit(features)

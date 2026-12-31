@@ -14,7 +14,7 @@ import json
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -61,10 +61,42 @@ def _warning_mechanisms(summary: Dict[str, Any]) -> set[str]:
     return mechanisms
 
 
+def _comm_loss_info(quality: Optional[Dict[str, Any]]) -> Tuple[int, float]:
+    """提取数据质量审计中的通讯离线事件次数与累计离线时长 [s]。"""
+    if not quality:
+        return 0, 0.0
+    n_events = int(quality.get("n_data_loss_events", 0) or 0)
+    total_s = float(quality.get("data_loss_total_seconds", 0.0) or 0.0)
+    return n_events, total_s
+
+
+def resolve_health_status(
+    summary: Dict[str, Any], quality: Optional[Dict[str, Any]] = None
+) -> str:
+    """结合电芯检测结论与通讯质量，输出最终健康状态（不掩盖告警，也不隐瞒通信降级）。"""
+    base = str(summary.get("pack_health_status", "未知"))
+    n_loss, _ = _comm_loss_info(quality)
+    if n_loss <= 0:
+        return base
+    if base == "数据为空":
+        return "通信降级/数据不可用"
+    if base == "正常":
+        return "通信降级（部分时段数据不可用，有效段未见电芯异常）"
+    return f"{base}｜含通信降级"
+
+
 def predict_root_cause(
     summary: Dict[str, Any], quality: Dict[str, Any]
 ) -> str:
-    """基于检测结果与触发机理的归因（规则化、可解释，拒绝张冠李戴）。"""
+    """基于检测结果、触发机理与数据质量的归因（规则化、可解释，拒绝张冠李戴）。"""
+    n_loss, loss_s = _comm_loss_info(quality)
+    loss_note = (
+        f"另检测到 {n_loss} 次通讯离线（累计 {loss_s:.1f} s，>5s 未伪造插值且离线时段 "
+        "AI 评分已暂停，本地 BMS 保护独立运行）"
+        if n_loss > 0
+        else ""
+    )
+
     events = summary.get("events", [])
     level2 = [e for e in events if e.get("level", 0) >= 2]
     if level2:
@@ -106,7 +138,8 @@ def predict_root_cause(
             conclusion = "疑似严重电芯一致性发散（内阻异常/析锂可能）"
         else:
             conclusion = "疑似严重电芯异常"
-        return f"{conclusion}（{'；'.join(parts)}；建议立即停机隔离并复核 BMS 告警）"
+        msg = f"{conclusion}（{'；'.join(parts)}；建议立即停机隔离并复核 BMS 告警）"
+        return f"{msg}；{loss_note}" if loss_note else msg
 
     abnormal = summary.get("abnormal_cells_list", [])
     if abnormal:
@@ -121,11 +154,25 @@ def predict_root_cause(
             causes.append("局部散热失效风险")
         if not causes:
             causes.append("电芯一致性轻微发散（建议持续监测）")
-        return f"电芯 {cell} 与组内其他电芯存在一致性偏差：{'；'.join(causes)}"
+        msg = f"电芯 {cell} 与组内其他电芯存在一致性偏差：{'；'.join(causes)}"
+        return f"{msg}；{loss_note}" if loss_note else msg
+
+    if summary.get("pack_health_status") == "数据为空":
+        return (
+            "通信降级/数据不可用：有效监测样本为空，AI 评分与异常检测已暂停，"
+            "请排查 CAN/BMS 通讯链路（BMS 本地保护独立运行）"
+        )
+    if n_loss > 0:
+        return (
+            f"通信降级/部分时段数据不可用（检测到 {n_loss} 次通讯离线，累计 {loss_s:.1f} s，"
+            ">5s 未伪造插值且离线时段 AI 评分已暂停）；有效采样段未检测到明显电芯异常"
+        )
     return "数据质量正常，未检测到明显异常"
 
 
-def build_recommendations(summary: Dict[str, Any]) -> List[str]:
+def build_recommendations(
+    summary: Dict[str, Any], quality: Optional[Dict[str, Any]] = None
+) -> List[str]:
     recs: List[str] = []
     abnormal = summary.get("abnormal_cells_list", [])
     level2 = [e for e in summary.get("events", []) if e.get("level", 0) >= 2]
@@ -147,6 +194,13 @@ def build_recommendations(summary: Dict[str, Any]) -> List[str]:
         recs.append(f"对 {','.join(cells)} 安排电芯一致性复核（容量/内阻），缩短巡检周期至原计划的一半。")
         if summary.get("max_pack_spread_T", 0.0) >= 3.0:
             recs.append("检查电池包散热风道与导热垫状态，排查局部散热失效。")
+    n_loss, loss_s = _comm_loss_info(quality)
+    if n_loss > 0:
+        recs.append(
+            f"排查 CAN/BMS 通讯链路（线束接触、终端电阻、波特率及 BMS 休眠唤醒配置），"
+            f"并复核离线时段（{n_loss} 次 / 累计 {loss_s:.1f} s）的 BMS 本地告警记录；"
+            "离线期间仅依赖 BMS 本地硬件保护。"
+        )
     recs.append("建议将本报告纳入运维档案，并与后续循环的容量衰减曲线交叉验证。")
     return recs
 
@@ -174,7 +228,7 @@ class BatterySafetyReporter:
                 "time_span_h": meta.get("time_span_h"),
             },
             "data_quality": quality,
-            "pack_health_status": summary.get("pack_health_status", "未知"),
+            "pack_health_status": resolve_health_status(summary, quality),
             "abnormal_cells_list": summary.get("abnormal_cells_list", []),
             "max_dT_dt": summary.get("max_dT_dt", 0.0),
             "max_abs_delta_v": summary.get("max_abs_delta_v", 0.0),
@@ -182,7 +236,7 @@ class BatterySafetyReporter:
             "events": summary.get("events", []),
             "warning_mechanisms": summary.get("warning_mechanisms", []),
             "root_cause_prediction": predict_root_cause(summary, quality),
-            "recommendations": build_recommendations(summary),
+            "recommendations": build_recommendations(summary, quality),
         }
         return report
 
