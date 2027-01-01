@@ -46,6 +46,7 @@ preprocessor.py — 工业级电池时序数据预处理管道
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Tuple, Union
 
@@ -227,9 +228,9 @@ class BatteryPreprocessor:
     # 对外主入口
     # ------------------------------------------------------------------ #
     def process(
-        self, data: Union[str, pd.DataFrame]
+        self, data: Union[str, os.PathLike, pd.DataFrame]
     ) -> Tuple[pd.DataFrame, BatteryQualityReport]:
-        """清洗数据。输入为 CSV 路径或长表 DataFrame，返回 (清洗后 df, 质量报告)。"""
+        """清洗数据。输入为 CSV 路径（str/PathLike）或长表 DataFrame，返回 (清洗后 df, 质量报告)。"""
         df = self._load(data)
         self._validate_schema(df)
         df = self._normalize(df)
@@ -260,9 +261,9 @@ class BatteryPreprocessor:
     # 内部实现
     # ------------------------------------------------------------------ #
     @staticmethod
-    def _load(data: Union[str, pd.DataFrame]) -> pd.DataFrame:
-        if isinstance(data, str):
-            df = pd.read_csv(data)
+    def _load(data: Union[str, os.PathLike, pd.DataFrame]) -> pd.DataFrame:
+        if isinstance(data, (str, os.PathLike)):
+            df = pd.read_csv(os.fspath(data))
             logger.info("已读取 CSV: %s (rows=%d)", data, len(df))
             return df
         if isinstance(data, pd.DataFrame):

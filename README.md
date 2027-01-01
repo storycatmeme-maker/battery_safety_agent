@@ -69,7 +69,7 @@ python skill_entry.py --data data/processed/nasa_pack_demo.csv --format pdf --ou
 python scripts/prepare_calce_data.py --cells CS2_35 CS2_36 --out data/processed/calce_pack.csv
 python scripts/ablation_study.py            # 消融实验对照表
 python scripts/slope_sweep.py               # 0.5–5°C/min 斜率扫描
-pytest -q                                   # 32 项测试
+pytest -q                                   # 34 项测试
 ```
 
 ## 四、两套公开数据集 + 4S NMC 真机 BMS 台架闭环
@@ -85,7 +85,7 @@ pytest -q                                   # 32 项测试
 
 **4S 真机台架闭环验证**：
 - **1.0A 恒流放电（7 分钟，约 86 mAh）**：`C1` 弱芯由 `3.895 V` 跌至 `3.334 V`（压降 `0.561 V`），`C2–C4` 维持 `3.765–3.773 V`，最大组内极差 `0.475 V`。不修改任何模型默认阈值，原生 `skill_entry.py` 精准定位 **`C1`（一级关注，`C2–C4` 零误报）**，输出 JSON/MD/PDF 报告并在 Streamlit 大屏可视化；
-- **21.5s CAN 通讯中断测试**：实测静默 `21.455 s` 后重新接回，采集脚本零崩溃自动恢复，`preprocessor` 标记 4 串 `data_loss` 且 `n_interpolated=0`（不伪造插值、AI 评分暂停），`reporter` 明确输出「通信降级（部分时段数据不可用，有效段未见电芯异常）」与链路排查建议。
+- **21.5s CAN 通讯中断测试**：原始日志静默 `21.455 s` 后重新接回；解码器对单体电压执行 `2.5–4.5 V` 物理范围校验，剔除 97 个越界帧（如 `0.221 V`、`4.999 V`），`preprocessor` 共标记 8 次 `data_loss`（4 串 × 2 段，含无效帧段）且 `n_interpolated=0`（不伪造插值、AI 评分暂停），`reporter` 输出「通信降级（部分时段数据不可用，有效段未见电芯异常）」与链路排查建议。
 
 ### 交叉验证与真机实测发现的 5 个隐藏假设（换数据集/上真机才暴露）
 
@@ -245,7 +245,11 @@ battery_safety_agent/
 │   ├── anomaly_model.py      # 物理规则(决策) + IsolationForest(发现)
 │   ├── reporter.py           # JSON / Markdown / PDF
 │   └── fault_injection.py    # 透明故障注入（热失控前兆/通讯中断/毛刺/微短路）
-├── tests/                    # 32 项 pytest
+├── hardware/
+│   ├── can_sniff.py           # PCAN 抓帧 + 达锂查询帧
+│   ├── can_logger.py          # 持续记录 CSV + 断线重连
+│   └── can_decode.py          # 达锂 R08AH CAN → 标准长表 CSV
+├── tests/                    # 34 项 pytest
 ├── app.py                    # Streamlit 大屏
 ├── skill_entry.py            # 标准 Skill 接口 + CLI
 └── 启动大屏.bat               # Windows 一键启动

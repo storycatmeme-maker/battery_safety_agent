@@ -23,6 +23,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
+import numpy as np
 import pandas as pd
 
 from src.preprocessor import BatteryPreprocessor
@@ -99,10 +100,43 @@ def run_safety_inspection_skill(
         )
 
     # ---- 3. 双引擎检测 ----
+    # 与 Streamlit 大屏保持一致：短台架日志不足基线时，优雅降级为
+    # “短片段观测与数据质量审计模式”，不因 IsolationForest 样本不足直接报错。
     detector = HybridAnomalyDetector(sensitivity=sensitivity)
-    detector.fit(features)
-    scored = detector.score(features)
-    summary = detector.summarize(scored)
+    min_baseline = max(50, detector.warmup_samples // 10)
+    ai_paused = len(features) < min_baseline
+    if ai_paused:
+        quality.warnings.append(
+            f"有效特征样本不足（{len(features)} < {min_baseline}）：已自动降级为"
+            "「短片段观测与数据质量审计模式」，暂停 IsolationForest 基线训练与 AI 异常评分"
+            "（BMS 本地硬件保护独立运行）。"
+        )
+        scored = features.copy()
+        scored["anomaly_score"] = np.nan
+        scored["level"] = 0
+        scored["is_alert"] = False
+        scored["ai_flag"] = False
+        scored["rule_flag"] = False
+        scored["rule_sustained"] = False
+        scored["dtdt_sustained"] = False
+        scored["dv_sustained"] = False
+        summary = {
+            "pack_health_status": (
+                "正常"
+                if quality.n_data_loss_events > 0
+                else "观测模式（基线样本不足，AI 评分暂停）"
+            ),
+            "abnormal_cells_list": [],
+            "max_dT_dt": round(float(np.nan_to_num(features["dT_dt"].max())), 4),
+            "max_abs_delta_v": round(float(np.nan_to_num(features["delta_V"].abs().max())), 4),
+            "max_pack_spread_T": round(float(np.nan_to_num(features["pack_spread_T"].max())), 3),
+            "events": [],
+            "warning_mechanisms": [],
+        }
+    else:
+        detector.fit(features)
+        scored = detector.score(features)
+        summary = detector.summarize(scored)
 
     # ---- 4. 报告组装 ----
     if isinstance(data_path, pd.DataFrame):

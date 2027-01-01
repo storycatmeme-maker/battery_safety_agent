@@ -30,3 +30,19 @@ def test_skill_writes_all_formats(tmp_path: Path):
     assert (out / "safety_report.md").exists()
     assert (out / "safety_report.pdf").exists()
     assert (out / "safety_report.pdf").stat().st_size > 1000
+
+
+def test_skill_accepts_path_input(tmp_path: Path):
+    csv_path = tmp_path / "pack_path.csv"
+    make_synthetic_pack(n_cells=4, n_cycles=3).to_csv(csv_path, index=False)
+    report = run_safety_inspection_skill(csv_path, out_format="none")
+    assert isinstance(report["pack_health_status"], str)
+
+
+def test_skill_short_bench_log_degrades_without_error(tmp_path: Path):
+    csv_path = tmp_path / "short_bench.csv"
+    make_synthetic_pack(n_cells=4, n_cycles=1).to_csv(csv_path, index=False)
+    report = run_safety_inspection_skill(str(csv_path), out_format="none")
+    assert "观测模式" in report["pack_health_status"]
+    assert report["events"] == []
+    assert any("短片段观测" in w for w in report["data_quality"]["warnings"])
